@@ -1,0 +1,486 @@
+// DoubleK Laundry Shop: database schema
+// Money is stored as Decimal(10,2) in Philippine Peso. Weights as Decimal(8,2) kg.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Admin users & auth ──────────────────────────────────────────────
+
+enum Role {
+  OWNER
+  ADMIN
+  STAFF
+}
+
+model User {
+  id                  String    @id @default(cuid())
+  email               String    @unique
+  name                String
+  passwordHash        String
+  role                Role      @default(STAFF)
+  isActive            Boolean   @default(true)
+  failedLoginAttempts Int       @default(0)
+  lockedUntil         DateTime?
+  lastLoginAt         DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  sessions      Session[]
+  auditLogs     AuditLog[]
+  statusChanges OrderStatusHistory[]
+  payments      Payment[]
+  ordersCreated Order[]              @relation("OrderCreatedBy")
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    String
+  entity    String
+  entityId  String?
+  details   Json?
+  ip        String?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([entity, entityId])
+}
+
+// ─── Configuration ───────────────────────────────────────────────────
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+enum PricingType {
+  PER_KG
+  PER_ITEM
+  FIXED
+  PER_LOAD // price per machine load; loads = ceil(weight / kgPerLoad)
+}
+
+model Service {
+  id               String      @id @default(cuid())
+  slug             String      @unique
+  name             String
+  shortDescription String
+  description      String
+  features         String[]    @default([])
+  icon             String      @default("shirt")
+  imageUrl         String?
+  pricingType      PricingType @default(PER_KG)
+  price            Decimal?    @db.Decimal(10, 2)
+  unitLabel        String?
+  minimumKg        Decimal?    @db.Decimal(8, 2)
+  kgPerLoad        Decimal?    @db.Decimal(8, 2) // PER_LOAD only: max kg in one load
+  turnaround       String?
+  isActive         Boolean     @default(true)
+  isBookable       Boolean     @default(true)
+  sortOrder        Int         @default(0)
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  orderItems OrderItem[]
+}
+
+model ServiceArea {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  isActive    Boolean  @default(false)
+  pickupFee   Decimal? @db.Decimal(10, 2)
+  deliveryFee Decimal? @db.Decimal(10, 2)
+  notes       String?
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  orders    Order[]
+  addresses CustomerAddress[]
+}
+
+enum SlotType {
+  PICKUP
+  DELIVERY
+  BOTH
+}
+
+model TimeSlot {
+  id         String   @id @default(cuid())
+  label      String
+  startTime  String // "HH:MM" (Asia/Manila)
+  endTime    String
+  type       SlotType @default(BOTH)
+  daysOfWeek Int[]    @default([0, 1, 2, 3, 4, 5, 6]) // 0 = Sunday
+  capacity   Int?
+  isActive   Boolean  @default(true)
+  sortOrder  Int      @default(0)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}
+
+enum DiscountType {
+  PERCENT
+  FIXED
+}
+
+model Promotion {
+  id            String       @id @default(cuid())
+  title         String
+  description   String?
+  code          String?      @unique
+  discountType  DiscountType @default(PERCENT)
+  value         Decimal      @db.Decimal(10, 2)
+  minSubtotal   Decimal?     @db.Decimal(10, 2)
+  startsAt      DateTime?
+  endsAt        DateTime?
+  isActive      Boolean      @default(true)
+  showOnWebsite Boolean      @default(true)
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  orders Order[]
+}
+
+// ─── Customers ───────────────────────────────────────────────────────
+
+model Customer {
+  id        String   @id @default(cuid())
+  name      String
+  mobile    String   @unique // normalized 09XXXXXXXXX
+  email     String?
+  notes     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  addresses CustomerAddress[]
+  orders    Order[]
+
+  @@index([name])
+}
+
+model CustomerAddress {
+  id            String       @id @default(cuid())
+  customerId    String
+  customer      Customer     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  label         String?
+  addressLine   String
+  barangay      String
+  serviceAreaId String?
+  serviceArea   ServiceArea? @relation(fields: [serviceAreaId], references: [id], onDelete: SetNull)
+  landmark      String?
+  isDefault     Boolean      @default(false)
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  @@index([customerId])
+}
+
+// ─── Orders ──────────────────────────────────────────────────────────
+
+enum OrderSource {
+  ONLINE
+  WALK_IN
+}
+
+enum OrderStatus {
+  PENDING_CONFIRMATION
+  CONFIRMED
+  SCHEDULED_FOR_PICKUP
+  PICKED_UP
+  WASHING
+  DRYING
+  FOLDING_IRONING
+  READY_FOR_COLLECTION
+  OUT_FOR_DELIVERY
+  COMPLETED
+  CANCELLED
+}
+
+enum PaymentMethod {
+  CASH
+  GCASH
+  MAYA
+  BANK_TRANSFER
+}
+
+enum PaymentStatus {
+  UNPAID
+  PARTIALLY_PAID
+  PAID
+  REFUNDED
+}
+
+model Order {
+  id        String      @id @default(cuid())
+  reference String      @unique
+  source    OrderSource @default(ONLINE)
+  status    OrderStatus @default(PENDING_CONFIRMATION)
+
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  // Contact & address snapshot at booking time
+  customerName  String
+  mobile        String
+  email         String?
+  addressLine   String?
+  barangay      String?
+  serviceAreaId String?
+  serviceArea   ServiceArea? @relation(fields: [serviceAreaId], references: [id], onDelete: SetNull)
+  landmark      String?
+
+  // Logistics
+  pickupRequired      Boolean   @default(true)
+  deliveryRequired    Boolean   @default(true)
+  preferredPickupDate DateTime? @db.Date
+  preferredPickupSlot String?
+  scheduledPickupAt   DateTime?
+  pickupSlot          String?
+  pickupCompletedAt   DateTime?
+  scheduledDeliveryAt DateTime?
+  deliverySlot        String?
+  deliveryCompletedAt DateTime?
+
+  // Laundry
+  estimatedWeightKg   Decimal? @db.Decimal(8, 2)
+  actualWeightKg      Decimal? @db.Decimal(8, 2)
+  specialInstructions String?
+
+  // Charges (PHP)
+  subtotal         Decimal    @default(0) @db.Decimal(10, 2)
+  pickupFee        Decimal    @default(0) @db.Decimal(10, 2)
+  deliveryFee      Decimal    @default(0) @db.Decimal(10, 2)
+  promotionId      String?
+  promotion        Promotion? @relation(fields: [promotionId], references: [id], onDelete: SetNull)
+  promoDiscount    Decimal    @default(0) @db.Decimal(10, 2)
+  manualDiscount   Decimal    @default(0) @db.Decimal(10, 2)
+  discountNote     String?
+  adjustmentAmount Decimal    @default(0) @db.Decimal(10, 2)
+  adjustmentNote   String?
+  total            Decimal    @default(0) @db.Decimal(10, 2)
+  pricesFinal      Boolean    @default(false) // true once staff confirm actual weight & charges
+
+  // Payment
+  preferredPaymentMethod PaymentMethod?
+  paymentStatus          PaymentStatus  @default(UNPAID)
+  amountPaid             Decimal        @default(0) @db.Decimal(10, 2)
+
+  // Consent & notes
+  termsAcceptedAt DateTime?
+  internalNotes   String?
+  cancelReason    String?
+
+  createdById String?
+  createdBy   User?     @relation("OrderCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  confirmedAt DateTime?
+  completedAt DateTime?
+  cancelledAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  items         OrderItem[]
+  statusHistory OrderStatusHistory[]
+  payments      Payment[]
+  notifications NotificationLog[]
+
+  @@index([status])
+  @@index([createdAt])
+  @@index([customerId])
+  @@index([preferredPickupDate])
+  @@index([scheduledPickupAt])
+  @@index([scheduledDeliveryAt])
+  @@index([mobile])
+}
+
+model OrderItem {
+  id          String      @id @default(cuid())
+  orderId     String
+  order       Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  serviceId   String?
+  service     Service?    @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  serviceName String
+  pricingType PricingType
+  unitPrice   Decimal?    @db.Decimal(10, 2)
+  quantity    Decimal     @default(0) @db.Decimal(8, 2) // kg for PER_KG and PER_LOAD, count otherwise
+  minimumKg   Decimal?    @db.Decimal(8, 2)
+  kgPerLoad   Decimal?    @db.Decimal(8, 2)
+  lineTotal   Decimal     @default(0) @db.Decimal(10, 2)
+  notes       String?
+
+  @@index([orderId])
+}
+
+model OrderStatusHistory {
+  id          String      @id @default(cuid())
+  orderId     String
+  order       Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status      OrderStatus
+  note        String?
+  changedById String?
+  changedBy   User?       @relation(fields: [changedById], references: [id], onDelete: SetNull)
+  createdAt   DateTime    @default(now())
+
+  @@index([orderId, createdAt])
+}
+
+// ─── Payments ────────────────────────────────────────────────────────
+
+enum PaymentType {
+  PAYMENT
+  REFUND
+}
+
+enum PaymentProvider {
+  MANUAL
+}
+
+enum PaymentRecordStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+model Payment {
+  id           String              @id @default(cuid())
+  orderId      String
+  order        Order               @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  type         PaymentType         @default(PAYMENT)
+  method       PaymentMethod
+  amount       Decimal             @db.Decimal(10, 2) // always positive; type decides the sign
+  provider     PaymentProvider     @default(MANUAL)
+  status       PaymentRecordStatus @default(SUCCEEDED)
+  referenceNo  String? // e.g. GCash reference number
+  providerRef  String? // reserved for future gateway transaction id
+  notes        String?
+  receivedAt   DateTime            @default(now())
+  recordedById String?
+  recordedBy   User?               @relation(fields: [recordedById], references: [id], onDelete: SetNull)
+  createdAt    DateTime            @default(now())
+
+  @@index([orderId])
+  @@index([receivedAt])
+}
+
+model PaymentQrCode {
+  id            String        @id @default(cuid())
+  method        PaymentMethod
+  label         String
+  accountName   String?
+  accountNumber String?
+  imageUrl      String?
+  instructions  String?
+  isActive      Boolean       @default(true)
+  sortOrder     Int           @default(0)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+}
+
+// ─── Website content ─────────────────────────────────────────────────
+
+model Testimonial {
+  id          String   @id @default(cuid())
+  name        String
+  location    String?
+  content     String
+  rating      Int?
+  isPublished Boolean  @default(true)
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model Faq {
+  id          String   @id @default(cuid())
+  question    String
+  answer      String
+  isPublished Boolean  @default(true)
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+enum InquiryStatus {
+  NEW
+  READ
+  RESOLVED
+}
+
+model Inquiry {
+  id        String        @id @default(cuid())
+  name      String
+  mobile    String?
+  email     String?
+  subject   String?
+  message   String
+  status    InquiryStatus @default(NEW)
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+
+  @@index([status, createdAt])
+}
+
+// ─── Notifications ───────────────────────────────────────────────────
+
+enum NotificationEvent {
+  BOOKING_CONFIRMATION
+  PICKUP_CONFIRMATION
+  LAUNDRY_READY
+  OUT_FOR_DELIVERY
+  ORDER_COMPLETED
+}
+
+enum NotificationStatus {
+  SENT
+  FAILED
+  SKIPPED
+}
+
+model NotificationTemplate {
+  id           String            @id @default(cuid())
+  event        NotificationEvent @unique
+  name         String
+  emailSubject String
+  emailBody    String
+  shortMessage String // SMS / Messenger / Viber friendly text
+  emailEnabled Boolean           @default(true)
+  updatedAt    DateTime          @updatedAt
+}
+
+model NotificationLog {
+  id        String             @id @default(cuid())
+  orderId   String?
+  order     Order?             @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  event     NotificationEvent
+  channel   String
+  recipient String
+  status    NotificationStatus
+  error     String?
+  createdAt DateTime           @default(now())
+
+  @@index([orderId])
+  @@index([createdAt])
+}

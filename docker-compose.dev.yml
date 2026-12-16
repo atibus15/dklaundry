@@ -1,0 +1,25 @@
+# Local development database only. Run the app with `npm run dev`.
+#   docker compose -f docker-compose.dev.yml up -d
+name: doublek-dev
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: doublek
+      POSTGRES_PASSWORD: doublek_dev_password
+      POSTGRES_DB: doublek
+      TZ: Asia/Manila
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - dev_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U doublek -d doublek"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  dev_pgdata:
